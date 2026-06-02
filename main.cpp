@@ -13,13 +13,6 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX 1
-#endif
-#include <windows.h>
-#endif
-
 using namespace std;
 using namespace std::chrono;
 
@@ -33,46 +26,41 @@ struct Client {
 };
 
 deque<Client> clientQueue;
-mutex queueMutex;
+mutex queueMutex;//защита от одновременного изименения разными потоками
 condition_variable queueCv;
 
-// Отдельный mutex нужен, чтобы сообщения из разных потоков не перемешивались.
-mutex coutMutex;
+mutex coutMutex;//зашита от некоректного вывода в консоль разными потоками
 
-atomic<bool> stopRequested = false;
+atomic<bool> stopRequested = false;//флаги для остановки потоков и контроля очистки
 atomic<bool> cleanerRunning = false;
-
+//атомик чтобы разные потоки не нарушали данные 
 atomic<int> nextClientId = 1;
 atomic<int> successfulExchanges = 0;
 atomic<int> removedClients = 0;
 atomic<long long> totalIdleTimeMs = 0;
-
+//пользовательские переменные
 int maxQueueSize = 0;
 int cashierCount = 0;
-vector<long long> cashierActiveTimeMs;
 
-mutex cleanerThreadsMutex;
-vector<thread> cleanerThreads;
+vector<long long> cashierActiveTimeMs;//сколько секунд касса обрабатывала заявки
 
-string operationToString(Operation operation) {
-    return operation == Operation::Buy ? "покупка" : "продажа";
-}
+mutex cleanerThreadsMutex;//защита вектора потоков клинеров 
+vector<thread> cleanerThreads;//потоки клинеры 
 
-Operation oppositeOperation(Operation operation) {
+Operation oppositeOperation(Operation operation) {//противоположная операция
     return operation == Operation::Buy ? Operation::Sell : Operation::Buy;
 }
 
-void safePrint(const string& text) {
+void safePrint(const string& text) {//безопасный вывод в консоль
     lock_guard<mutex> lock(coutMutex);
     cout << text << endl;
 }
 
-void handleSignal(int) {
-    // В обработчике Ctrl+C только ставим флаг. Писать в cout отсюда нельзя.
+void handleSignal(int) {//обработка cntrl+c
     stopRequested = true;
 }
 
-int readPositiveInt(const string& prompt) {
+int readPositiveInt(const string& prompt) {//получение ввода только положительного числа 
     while (true) {
         {
             lock_guard<mutex> lock(coutMutex);
@@ -86,30 +74,21 @@ int readPositiveInt(const string& prompt) {
 
         cin.clear();
         cin.ignore(numeric_limits<streamsize>::max(), '\n');
-        safePrint("Введите положительное целое число.");
+        safePrint("Enter a positive integer.");
     }
 }
 
-bool containsId(const vector<int>& ids, int id) {
+bool containsId(const vector<int>& ids, int id) {//поиск id в векторе
     return find(ids.begin(), ids.end(), id) != ids.end();
 }
 
-bool hasUnreservedClientLocked() {
+bool hasUnreservedClientLocked() {//поиск в очереди незарезервированного 
     return any_of(clientQueue.begin(), clientQueue.end(), [](const Client& client) {
         return !client.reserved;
     });
 }
 
-int findFirstUnreservedClientLocked() {
-    for (size_t i = 0; i < clientQueue.size(); ++i) {
-        if (!clientQueue[i].reserved) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-int findNextUnreservedClientLocked(size_t startIndex) {
+int findNextUnreservedClientLocked(size_t startIndex) {//поиск индекса первого незарезерв клиента
     for (size_t i = startIndex; i < clientQueue.size(); ++i) {
         if (!clientQueue[i].reserved) {
             return static_cast<int>(i);
@@ -118,12 +97,9 @@ int findNextUnreservedClientLocked(size_t startIndex) {
     return -1;
 }
 
-// Рекурсивно ищем набор клиентов противоположного типа с нужной суммой жетонов.
-// Функция вызывается только при захваченном queueMutex.
-bool findPartnersRecursiveLocked(size_t startIndex,
-                                 Operation neededOperation,
-                                 int remainingTokens,
-                                 vector<int>& partnerIds) {
+//поиск противоположной операции и нужной суммы у другого клиента
+//рекурсия
+bool findPartnersRecursiveLocked(size_t startIndex,Operation neededOperation,int remainingTokens,vector<int>& partnerIds) {
     if (remainingTokens == 0) {
         return true;
     }
@@ -137,14 +113,11 @@ bool findPartnersRecursiveLocked(size_t startIndex,
             continue;
         }
 
-        // Резервируем клиента на время попытки. Если ветка не подошла, снимем резерв.
+        //резерв клиента с добавлением его в нужных
         candidate.reserved = true;
         partnerIds.push_back(candidate.id);
 
-        if (findPartnersRecursiveLocked(i + 1,
-                                        neededOperation,
-                                        remainingTokens - candidate.tokens,
-                                        partnerIds)) {
+        if (findPartnersRecursiveLocked(i + 1, neededOperation, remainingTokens - candidate.tokens, partnerIds)) {
             return true;
         }
 
@@ -155,12 +128,8 @@ bool findPartnersRecursiveLocked(size_t startIndex,
     return false;
 }
 
-// Чистая проверка: можно ли собрать сумму, не меняя reserved.
-// Функция вызывается только при захваченном queueMutex.
-bool canBuildSumLocked(size_t startIndex,
-                       Operation neededOperation,
-                       int remainingTokens,
-                       int skippedClientId) {
+//проверка сбора нужной суммы 
+bool canBuildSumLocked(size_t startIndex, Operation neededOperation, int remainingTokens, int skippedClientId) {
     if (remainingTokens == 0) {
         return true;
     }
@@ -186,8 +155,7 @@ bool canBuildSumLocked(size_t startIndex,
     return false;
 }
 
-// Проверяет, может ли сейчас выполниться хотя бы один обмен.
-// Зарезервированные клиенты не учитываются, потому что их уже заняли другие кассы.
+//проверка возможности обмена для всех нерезерв 
 bool canAnyExchangeLocked() {
     for (const Client& mainClient : clientQueue) {
         if (mainClient.reserved) {
@@ -205,8 +173,8 @@ bool canAnyExchangeLocked() {
     return false;
 }
 
-void cleanerThreadFunction() {
-    safePrint("[Очистка] поток очистки запущен.");
+void cleanerThreadFunction() {//поток очистки
+    safePrint("[Cleaner] started.");
 
     int removedNow = 0;
 
@@ -215,30 +183,20 @@ void cleanerThreadFunction() {
 
         const size_t oldSize = clientQueue.size();
         clientQueue.erase(remove_if(clientQueue.begin(), clientQueue.end(),
-                                    [](const Client& client) {
-                                        return !client.reserved;
-                                    }),
-                          clientQueue.end());
-
+                                    [](const Client& client) {return !client.reserved;}),clientQueue.end());
         removedNow = static_cast<int>(oldSize - clientQueue.size());
         removedClients.fetch_add(removedNow);
     }
 
     queueCv.notify_all();
 
-    {
-        ostringstream out;
-        out << "[Очистка] удалено клиентов: " << removedNow << ".";
-        safePrint(out.str());
-    }
-
     cleanerRunning = false;
     queueCv.notify_all();
 
-    safePrint("[Очистка] поток очистки остановлен.");
+    safePrint("[Cleaner] stopped.");
 }
 
-void tryStartCleanerThread() {
+void tryStartCleanerThread() {//запуск потока очистки, если остановился или уже запущен то не надо 
     if (stopRequested) {
         return;
     }
@@ -252,7 +210,7 @@ void tryStartCleanerThread() {
     cleanerThreads.emplace_back(cleanerThreadFunction);
 }
 
-void generatorThreadFunction() {
+void generatorThreadFunction() {//поток генератор клиентов
     mt19937 generator(random_device{}());
     uniform_int_distribution<int> operationDist(0, 1);
     uniform_int_distribution<int> tokenDist(0, 2);
@@ -265,8 +223,6 @@ void generatorThreadFunction() {
 
         unique_lock<mutex> lock(queueMutex);
 
-        // condition_variable всегда используется с предикатом:
-        // так поток не ошибется при ложном пробуждении.
         queueCv.wait_for(lock, milliseconds(200), [] {
             return stopRequested.load() ||
                    clientQueue.size() < static_cast<size_t>(maxQueueSize);
@@ -287,41 +243,30 @@ void generatorThreadFunction() {
 
         clientQueue.push_back(client);
 
-        ostringstream out;
-        out << "[Генератор] клиент #" << client.id
-            << ": " << operationToString(client.operation)
-            << ", " << client.tokens << " жет.";
-        const string message = out.str();
-
         lock.unlock();
         queueCv.notify_all();
-        safePrint(message);
     }
 
-    safePrint("[Генератор] поток генератора остановлен.");
+    safePrint("[Generator] stopped.");
 }
 
-void cashierThreadFunction(int cashierNumber) {
+void cashierThreadFunction(int cashierNumber) {//поток кассы
     mt19937 generator(random_device{}() + cashierNumber);
-    uniform_int_distribution<int> processingDist(150, 500);
+    uniform_int_distribution<int> processingDist(150, 500);//случайное время обработки обмена
 
-    while (!stopRequested) {
+    while (!stopRequested) {//пока не остановили
         bool exchangeFound = false;
         bool failedBecauseNoPartners = false;
         bool shouldStartCleaner = false;
         bool shouldNotify = false;
-
-        int mainClientId = 0;
-        int mainClientTokens = 0;
-        Operation mainClientOperation = Operation::Buy;
         vector<int> partnerIds;
 
-        const auto idleStart = steady_clock::now();
+        const auto idleStart = steady_clock::now();//возможное время начала работы кассы
 
         {
-            unique_lock<mutex> lock(queueMutex);
+            unique_lock<mutex> lock(queueMutex);//пока захвачен лругие не могут менять очередь
 
-            queueCv.wait_for(lock, milliseconds(100), [] {
+            queueCv.wait_for(lock, milliseconds(100), [] {//ложные пробуждения или стоп
                 return stopRequested.load() || hasUnreservedClientLocked();
             });
 
@@ -331,7 +276,7 @@ void cashierThreadFunction(int cashierNumber) {
 
             size_t searchStart = 0;
 
-            while (true) {
+            while (true) {//поиск доступного клиента
                 const int mainIndex = findNextUnreservedClientLocked(searchStart);
                 if (mainIndex == -1) {
                     break;
@@ -340,9 +285,7 @@ void cashierThreadFunction(int cashierNumber) {
                 Client& mainClient = clientQueue[mainIndex];
                 mainClient.reserved = true;
 
-                mainClientId = mainClient.id;
-                mainClientTokens = mainClient.tokens;
-                mainClientOperation = mainClient.operation;
+                const int mainClientId = mainClient.id;//резерв чтобы другая касса не работала с ним
                 partnerIds.clear();
 
                 exchangeFound = findPartnersRecursiveLocked(0,
@@ -350,7 +293,7 @@ void cashierThreadFunction(int cashierNumber) {
                                                             mainClient.tokens,
                                                             partnerIds);
 
-                if (exchangeFound) {
+                if (exchangeFound) {//поиск клиента с противополодной операцией и суммой
                     vector<int> idsToRemove = partnerIds;
                     idsToRemove.push_back(mainClientId);
 
@@ -369,34 +312,15 @@ void cashierThreadFunction(int cashierNumber) {
                 shouldNotify = true;
                 searchStart = static_cast<size_t>(mainIndex) + 1;
             }
+            //обмен не нашли => очистка
+            if (!exchangeFound && failedBecauseNoPartners && clientQueue.size() >= static_cast<size_t>(maxQueueSize) && !canAnyExchangeLocked()) {shouldStartCleaner = true;}}
 
-            if (!exchangeFound && failedBecauseNoPartners &&
-                clientQueue.size() >= static_cast<size_t>(maxQueueSize) &&
-                !canAnyExchangeLocked()) {
-                shouldStartCleaner = true;
-            }
-        }
-
-        if (shouldNotify) {
+        if (shouldNotify) {//если нашли обмен или не нашли и очередь полная, то нужно разбудить другие потоки
             queueCv.notify_all();
         }
 
-        if (exchangeFound) {
+        if (exchangeFound) {//обмен
             const int processingMs = processingDist(generator);
-
-            {
-                ostringstream out;
-                out << "[Касса " << cashierNumber << "] обмен: основной клиент #"
-                    << mainClientId << " (" << operationToString(mainClientOperation)
-                    << ", " << mainClientTokens << " жет.), партнеры:";
-
-                for (int id : partnerIds) {
-                    out << " #" << id;
-                }
-
-                out << ". Обработка " << processingMs << " мс.";
-                safePrint(out.str());
-            }
 
             const auto activeStart = steady_clock::now();
             this_thread::sleep_for(milliseconds(processingMs));
@@ -406,7 +330,7 @@ void cashierThreadFunction(int cashierNumber) {
                 duration_cast<milliseconds>(activeFinish - activeStart).count();
 
             successfulExchanges.fetch_add(1);
-        } else if (failedBecauseNoPartners) {
+        } else if (failedBecauseNoPartners) {//если не обмен то плюсуем простой 
             if (shouldStartCleaner) {
                 tryStartCleanerThread();
             }
@@ -421,74 +345,12 @@ void cashierThreadFunction(int cashierNumber) {
 
     {
         ostringstream out;
-        out << "[Касса " << cashierNumber << "] поток кассы остановлен.";
+        out << "[Cashier " << cashierNumber << "] stopped.";
         safePrint(out.str());
     }
 }
 
-void monitorThreadFunction() {
-    while (!stopRequested) {
-        for (int i = 0; i < 10 && !stopRequested; ++i) {
-            this_thread::sleep_for(milliseconds(100));
-        }
-
-        if (stopRequested) {
-            break;
-        }
-
-        int buy2 = 0;
-        int buy6 = 0;
-        int buy12 = 0;
-        int sell2 = 0;
-        int sell6 = 0;
-        int sell12 = 0;
-        int reservedCount = 0;
-        size_t queueSize = 0;
-
-        {
-            lock_guard<mutex> lock(queueMutex);
-            queueSize = clientQueue.size();
-
-            for (const Client& client : clientQueue) {
-                if (client.reserved) {
-                    ++reservedCount;
-                }
-
-                if (client.operation == Operation::Buy) {
-                    if (client.tokens == 2) {
-                        ++buy2;
-                    } else if (client.tokens == 6) {
-                        ++buy6;
-                    } else {
-                        ++buy12;
-                    }
-                } else {
-                    if (client.tokens == 2) {
-                        ++sell2;
-                    } else if (client.tokens == 6) {
-                        ++sell6;
-                    } else {
-                        ++sell12;
-                    }
-                }
-            }
-        }
-
-        ostringstream out;
-        out << "[Монитор] очередь: " << queueSize << "/" << maxQueueSize
-            << ", покупка 2/6/12: " << buy2 << "/" << buy6 << "/" << buy12
-            << ", продажа 2/6/12: " << sell2 << "/" << sell6 << "/" << sell12
-            << ", reserved: " << reservedCount
-            << ", обменов: " << successfulExchanges.load()
-            << ", удалено: " << removedClients.load() << ".";
-
-        safePrint(out.str());
-    }
-
-    safePrint("[Монитор] поток монитора остановлен.");
-}
-
-void joinCleanerThreads() {
+void joinCleanerThreads() {//ожидание всех очисток
     lock_guard<mutex> lock(cleanerThreadsMutex);
 
     for (thread& cleanerThread : cleanerThreads) {
@@ -498,68 +360,54 @@ void joinCleanerThreads() {
     }
 }
 
-void printFinalStatistics() {
+void printFinalStatistics() {//вывод финальной статистики
     ostringstream out;
 
-    out << "\n========== Итоговая статистика ==========\n";
-    out << "Общее время простоя касс из-за невозможности подобрать партнеров: "
-        << totalIdleTimeMs.load() << " мс\n";
+    out << "\nfinal statistics\n";
+    out << "Total free time of cashiers: "
+        << totalIdleTimeMs.load() << " ms\n";
 
     for (int i = 0; i < cashierCount; ++i) {
-        out << "Активная обработка кассы " << (i + 1) << ": "
-            << cashierActiveTimeMs[i] << " мс\n";
+        out << "active processing time of cashier " << (i + 1) << ": "
+            << cashierActiveTimeMs[i] << " ms\n";
     }
 
-    out << "Успешно выполнено обменов: " << successfulExchanges.load() << "\n";
-    out << "Удалено клиентов при очистке очереди: " << removedClients.load() << "\n";
-    out << "=========================================";
+    out << "successful exchanges: " << successfulExchanges.load() << "\n";
+    out << "deleted clients during queue cleanup: " << removedClients.load() << "\n";
 
     safePrint(out.str());
 }
 
 int main() {
-#ifdef _WIN32
-    // В Windows включаем UTF-8 для корректного вывода русского текста в консоль.
-    SetConsoleCP(CP_UTF8);
-    SetConsoleOutputCP(CP_UTF8);
-#endif
+    signal(SIGINT, handleSignal);//при ctrl+c остановка
 
-    signal(SIGINT, handleSignal);
-
-    maxQueueSize = readPositiveInt("Введите максимальный размер общей очереди: ");
-    cashierCount = readPositiveInt("Введите количество касс: ");
+    maxQueueSize = readPositiveInt("insert max queue size: ");
+    cashierCount = readPositiveInt("insert cashier count: ");
     cashierActiveTimeMs.assign(cashierCount, 0);
 
-    safePrint("\nПрограмма запущена. Для остановки нажмите Ctrl+C.\n");
+    safePrint("\nprogramm started. Press Ctrl+C to stop.\n");
 
-    thread generatorThread(generatorThreadFunction);
+    thread generatorThread(generatorThreadFunction);//создание потока генератора клиентов 
 
-    vector<thread> cashierThreads;
+    vector<thread> cashierThreads;//кассы 
     for (int i = 1; i <= cashierCount; ++i) {
         cashierThreads.emplace_back(cashierThreadFunction, i);
     }
 
-    thread monitorThread(monitorThreadFunction);
-
-    while (!stopRequested) {
+    while (!stopRequested) {//поток ждет сигнала стоп
         this_thread::sleep_for(milliseconds(100));
     }
 
-    safePrint("\nПолучен сигнал остановки. Завершаем потоки...");
-    queueCv.notify_all();
+    queueCv.notify_all();//все потоки реагируют на стоп 
 
-    if (generatorThread.joinable()) {
+    if (generatorThread.joinable()) {//проверка и ожидание генератора клиентов
         generatorThread.join();
     }
 
-    for (thread& cashierThread : cashierThreads) {
+    for (thread& cashierThread : cashierThreads) {//проверка и ожидание касс
         if (cashierThread.joinable()) {
             cashierThread.join();
         }
-    }
-
-    if (monitorThread.joinable()) {
-        monitorThread.join();
     }
 
     joinCleanerThreads();

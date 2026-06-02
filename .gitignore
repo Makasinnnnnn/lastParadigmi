@@ -1,6 +1,14 @@
-app.exe
-app
+# Compiled Object files
 *.o
 *.obj
+
+# Linker files
 *.ilk
+
+# Debugger files
 *.pdb
+
+# Executables
+*.exe
+*.out
+*.app
