@@ -12,3 +12,10 @@
 *.exe
 *.out
 *.app
+
+.env*
+.idea/
+.vscode/
+*.log
+*.key
+*.pem
